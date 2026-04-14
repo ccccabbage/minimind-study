@@ -72,7 +72,14 @@ class MokioMindConfig(PretrainedConfig):
         )
 
 import torch
+import math
 import torch.nn as nn
+from torch.nn import init
+from typing import Optional, Tuple, List, Union
+import torch.nn.functional as F
+from transformers.activations import ACT2FN
+from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 # 继承nn.Module，定义RMSNorm类
 class RMSNorm(nn.Module):
@@ -166,3 +173,128 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
         rotate_half(k) * sin.unsqueeze(unsqueeze_dim)
     )
     return q_embed, k_embed
+
+# GQA 多头注意力的 key/value 重复扩展
+# 把少量 kv 头复制多份，变成和query 头数一致，方便做注意力计算。
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    bs, slen, num_key_value_heads, head_dim = x.shape
+    if n_rep == 1:
+        return x
+
+    return (
+        x[:, :, :, None, :] # 插入一个大小为 1 的新维度
+        .expand(bs, slen, num_key_value_heads, n_rep, head_dim) # 沿新维度复制 n_rep 次
+        .reshape(bs, slen, num_key_value_heads * n_rep, head_dim) # 合并回头维度
+    )
+
+# GQA
+class Attention(nn.Module):
+    def __init__(self, args: MokioMindConfig):
+        super().__init__()
+
+        self.num_key_value_heads = (
+            args.num_attention_heads
+            if args.num_key_value_heads is None
+            else args.num_key_value_heads
+        )
+
+        # 强制要求「注意力头数」必须是「键值头数」的整数倍，否则直接报错中断。
+        assert args.num_attention_heads % self.num_key_value_heads == 0
+
+        self.n_local_heads = args.num_attention_heads
+        self.n_local_kv_heads = self.num_key_value_heads
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads # 算出每个 KV 头需要重复多少次，才能和 Q 头数量对齐
+        self.head_dim = args.hidden_size // args.num_attention_heads # 计算每个头的维度
+
+        # 把输入分别变成 Q、K、V，并把注意力结果映射回去，实现多头注意力的核心线性变换。
+        self.q_proj = nn.Linear(
+            args.hidden_size, args.num_attention_heads * self.head_dim, bias=False
+        )
+        self.k_proj = nn.Linear(
+            args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
+        )
+        self.v_proj = nn.Linear(
+            args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
+        )
+        self.o_proj = nn.Linear(
+            args.num_attention_heads * self.head_dim, args.hidden_size, bias=False
+        )
+
+        self.attn_dropout = nn.Dropout(args.dropout)
+        self.resid_dropout = nn.Dropout(args.dropout)
+        self.dropout = args.dropout
+        self.flash = (
+            hasattr(torch.nn.functional, "scaled_dot_product_attention") # 检查当前 PyTorch 版本是否内置了高效注意力函数 scaled_dot_product_attention
+            and args.flash_attention # 同时用户配置里开启了 flash_attention 选项
+        )
+        #  只有两个条件同时满足，才把 self.flash 设为 True
+        #  后续在前向传播时使用 FlashAttention 加速；否则走普通注意力实现
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache=False,
+        attention_mask: Optional[torch.Tensor] = None,
+    ):
+        bsz, seq_len, _ = x.shape # 忽略第三个维度
+        xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
+        xk = xk.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+
+        cos, sin = position_embeddings # 把预计算好的位置余弦、正弦值拆出来，用于对 query/key 做旋转。
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+
+        # kv_cache实现
+        # 复用之前的键值对，只计算新 token 的 KV 并拼接，避免重复计算整个序列，实现流式生成加速。
+        if past_key_value is not None:
+            xk = torch.cat([past_key_value[0], xk], dim=1)
+            xv = torch.cat([past_key_value[1], xv], dim=1)
+        past_kv = (xk, xv) if use_cache else None
+
+        # [batch, seq_len, n_heads, head_dim] -> [batch, n_heads, seq_len, head_dim]
+        # 把头维度放到序列长度前面，方便后续做多头矩阵乘法
+        xq, xk, xv = (
+            xq.transpose(1, 2),
+            repeat_kv(xk, self.n_rep).transpose(1, 2),
+            repeat_kv(xv, self.n_rep).transpose(1, 2),
+        )
+
+        if (
+            self.flash
+            and (seq_len > 1)
+            and (past_key_value is None)
+            and (attention_mask is None or torch.all(attention_mask == 1))
+        ):
+            output = F.scaled_dot_product_attention(
+                xq,
+                xk,
+                xv,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=True, # 自动上三角掩码，实现因果语言模型（只能看前面 token）
+            )
+        else:
+            # 计算注意力分数
+            scores = (xq @ xk.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            # 构造上三角全 -inf 掩码，只允许每个位置只看自己及之前的位置
+            scores[:, :, :, -seq_len:] += torch.triu(
+                torch.full((seq_len, seq_len), float("-inf"), device=scores.device),
+                diagonal=1, # 主对角线上方一条斜线开始
+            )
+
+            # 应用外部注意力掩码（padding 屏蔽），避免模型关注无效位置
+            if attention_mask is not None:
+                extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
+                extended_attention_mask = (1.0 - extended_attention_mask) * -1e9
+                scores = scores + extended_attention_mask
+
+            scores = F.softmax(scores.float(), dim=-1).type_as(xq)
+            scores = self.attn_dropout(scores)
+            output = scores @ xv # 用注意力权重对值 xv 加权求和，得到最终注意力输出
+
+        # 把多个头的结果拼接合并，变回 (batch_size, seq_len, hidden_dim)
+        output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
+        output = self.resid_dropout(self.o_proj(output))
+        return output, past_kv
